@@ -8,7 +8,9 @@ use crate::models::{
     SetLauncherInput, SetToolSetupInput, SetWeeklyLockInput, StartApiGatewayInput,
     SwitchAccountInput, ToolId, ToolStatus, UsageOrgLabel, UsageReport, WeeklyLock,
 };
-use crate::quota::{read_claude_profile, read_quota, ClaudeProfileIdentity};
+use crate::quota::{
+    read_claude_profile, read_quota, read_quota_with, ClaudeProfileIdentity, ReadPolicy,
+};
 use crate::store::{normalize_account_states, Store, StoredState};
 use crate::tools::{
     antigravity_capture, antigravity_current_token, antigravity_new_login, antigravity_open_ide,
@@ -1000,12 +1002,33 @@ impl ManagedState {
         Ok(())
     }
 
+    /// Re-read every account of a tool because somebody asked (refresh button, tray, token check).
     pub fn refresh_tool(&self, tool_id: ToolId, app: Option<&AppHandle>) -> Result<AppSnapshot> {
+        self.refresh_tool_paced(tool_id, app, false)
+    }
+
+    /// The same refresh for the background poller and window focus: accounts whose numbers were read
+    /// recently enough are served from cache instead of asking the provider again (see
+    /// `quota::ReadPolicy`), so opening the window ten times costs no extra requests.
+    pub fn refresh_tool_auto(
+        &self,
+        tool_id: ToolId,
+        app: Option<&AppHandle>,
+    ) -> Result<AppSnapshot> {
+        self.refresh_tool_paced(tool_id, app, true)
+    }
+
+    fn refresh_tool_paced(
+        &self,
+        tool_id: ToolId,
+        app: Option<&AppHandle>,
+        automatic: bool,
+    ) -> Result<AppSnapshot> {
         // Phase 1: collect (account_id, config_dir) — brief lock, no HTTP, no disk I/O.
         // Also collect the dirs that may need their shared session link healed; the filesystem work
         // runs AFTER the lock is dropped so a slow disk never blocks the UI or other commands.
         let (accounts_info, heal_targets): (
-            Vec<(String, std::path::PathBuf)>,
+            Vec<(String, std::path::PathBuf, ReadPolicy)>,
             Vec<std::path::PathBuf>,
         ) = {
             let data = self
@@ -1029,9 +1052,17 @@ impl ManagedState {
                         && a.api_provider.is_none()
                 })
                 .map(|a| {
+                    let policy = if automatic {
+                        ReadPolicy::Auto {
+                            active: a.state == AccountState::Active,
+                        }
+                    } else {
+                        ReadPolicy::Manual
+                    };
                     (
                         a.id.clone(),
                         account_config_dir_with_default(&self.store, a, &default_config_dir),
+                        policy,
                     )
                 })
                 .collect();
@@ -1063,9 +1094,11 @@ impl ManagedState {
         let results: Vec<(String, QuotaInfo)> = {
             let handles: Vec<_> = accounts_info
                 .into_iter()
-                .map(|(account_id, config_dir)| {
+                .map(|(account_id, config_dir, policy)| {
                     let tid = tool_id.clone();
-                    std::thread::spawn(move || (account_id, read_quota(&tid, &config_dir)))
+                    std::thread::spawn(move || {
+                        (account_id, read_quota_with(&tid, &config_dir, policy))
+                    })
                 })
                 .collect();
             handles.into_iter().filter_map(|h| h.join().ok()).collect()
@@ -1282,6 +1315,58 @@ impl ManagedState {
     }
 
     /// Current settings of the always-on-top quota overlay.
+    /// `settings.json` every OAuth Claude account shares (the profiles symlink to it).
+    fn claude_shared_settings_path(&self) -> Result<std::path::PathBuf> {
+        let data = self
+            .data
+            .lock()
+            .map_err(|_| anyhow::anyhow!("state lock poisoned"))?;
+        Ok(resolved_default_config_dir(&data, &ToolId::Claude).join("settings.json"))
+    }
+
+    /// Whether running Claude Code sessions feed quota to the app through the statusline script.
+    pub fn claude_statusline_enabled(&self) -> bool {
+        self.claude_shared_settings_path()
+            .is_ok_and(|settings| crate::statusline::is_enabled(&settings))
+    }
+
+    /// Turn the statusline quota feed on or off (see `statusline.rs`). Returns the resulting state.
+    pub fn set_claude_statusline(&self, enabled: bool) -> Result<bool> {
+        let settings = self.claude_shared_settings_path()?;
+        let script = crate::statusline::script_path();
+        let mut data = self
+            .data
+            .lock()
+            .map_err(|_| anyhow::anyhow!("state lock poisoned"))?;
+        if enabled {
+            let remembered = data.claude_statusline_original.clone();
+            if let crate::statusline::Enabled::Installed { original_command } =
+                crate::statusline::enable(&settings, &script, remembered.as_deref())?
+            {
+                data.claude_statusline_original = original_command;
+                self.store.save(&data)?;
+            }
+        } else {
+            crate::statusline::disable(
+                &settings,
+                &script,
+                data.claude_statusline_original.as_deref(),
+            )?;
+            if data.claude_statusline_original.take().is_some() {
+                self.store.save(&data)?;
+            }
+        }
+        Ok(crate::statusline::is_enabled(&settings))
+    }
+
+    /// Startup repair: when the feed is on, make sure the script exists and is the current version
+    /// (a deleted `~/.local/bin` file or an app update would otherwise silently stop the feed).
+    pub fn heal_claude_statusline(&self) {
+        if self.claude_statusline_enabled() {
+            let _ = self.set_claude_statusline(true);
+        }
+    }
+
     pub fn overlay_settings(&self) -> Result<OverlaySettings> {
         let data = self
             .data

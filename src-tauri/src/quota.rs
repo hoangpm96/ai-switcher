@@ -24,6 +24,9 @@ pub(crate) enum LiveQuotaError {
 }
 
 fn classify_live_quota_error(error: &anyhow::Error) -> LiveQuotaError {
+    if error.downcast_ref::<ClaudeTokenExpired>().is_some() {
+        return LiveQuotaError::Authentication;
+    }
     let message = error.to_string().to_ascii_lowercase();
     if message.contains("429") {
         LiveQuotaError::RateLimited
@@ -47,6 +50,12 @@ fn classify_live_quota_error(error: &anyhow::Error) -> LiveQuotaError {
 /// or `~/.claude` for the default account). Claude stores the keychain token by the
 /// hash of this path, so the correct dir must be passed to read each account's quota.
 pub fn read_quota(tool_id: &ToolId, config_dir: &Path) -> QuotaInfo {
+    read_quota_with(tool_id, config_dir, ReadPolicy::Manual)
+}
+
+/// `read_quota` with an explicit pace: automatic refreshes pass `ReadPolicy::Auto` so they reuse
+/// cached numbers far longer than a refresh somebody asked for.
+pub fn read_quota_with(tool_id: &ToolId, config_dir: &Path, policy: ReadPolicy) -> QuotaInfo {
     // While the Mac is awake (this UI/periodic read only runs then), mirror an app-managed DIR
     // account's keychain token into its `.credentials.json` file if the file is missing/stale. The
     // file is what an unattended DarkWake prime can read (the keychain is locked then). This only
@@ -57,7 +66,7 @@ pub fn read_quota(tool_id: &ToolId, config_dir: &Path) -> QuotaInfo {
 
     let result = match tool_id {
         ToolId::Codex => read_codex_quota(config_dir),
-        ToolId::Claude => read_claude_quota(config_dir),
+        ToolId::Claude => read_claude_quota(config_dir, policy),
         ToolId::Cursor => read_cursor_quota(config_dir),
         ToolId::Opencode => read_opencode_quota(config_dir),
         ToolId::Antigravity => read_antigravity_quota(),
@@ -66,15 +75,19 @@ pub fn read_quota(tool_id: &ToolId, config_dir: &Path) -> QuotaInfo {
     let mut quota = result.unwrap_or_else(|e| match tool_id {
         // Antigravity only exposes quota while the IDE is open (language server runs locally).
         ToolId::Antigravity => QuotaInfo::with_message("Open Antigravity IDE to read quota"),
-        _ => match e.downcast_ref::<ClaudeRateLimited>() {
-            // Already a complete, user-facing sentence — no "Couldn't read quota:" prefix.
-            Some(limited) => {
+        // The two Claude errors below are already complete, user-facing sentences — no
+        // "Couldn't read quota:" prefix.
+        _ => {
+            if let Some(limited) = e.downcast_ref::<ClaudeRateLimited>() {
                 let mut quota = QuotaInfo::with_message(limited.to_string());
                 quota.rate_limited_until = Some(limited.until.to_rfc3339());
                 quota
+            } else if let Some(expired) = e.downcast_ref::<ClaudeTokenExpired>() {
+                QuotaInfo::with_message(expired.to_string())
+            } else {
+                QuotaInfo::with_message(format!("Couldn't read quota: {e:#}"))
             }
-            None => QuotaInfo::with_message(format!("Couldn't read quota: {e:#}")),
-        },
+        }
     });
     // A Claude plan label comes from the stored credential, not the usage response, so it stays
     // available even when that request failed (stale token) — the row reads "Pro · couldn't read
@@ -226,21 +239,86 @@ fn parse_rfc3339_epoch(reset_at: &str) -> Option<i64> {
 //   User-Agent: claude-code/<version>   (missing this header causes repeated 429s)
 // Returns five_hour.utilization / seven_day.utilization (0–100) + resets_at ISO.
 //
-// The endpoint rate-limit is fairly strict, so cache the result for 60s PER config dir (using
-// a single shared cache would let one account's quota mask another's when refreshing many accounts).
+// The endpoint rate-limit is strict and undocumented, so every read goes through a cache PER config
+// dir (a single shared cache would let one account's quota mask another's): 60s for a manual
+// refresh, and a slower, adaptive pace for automatic ones — see `ReadPolicy` / `claude_cache_ttl`.
+// The same numbers also reach a running CLI session for free (statusline `rate_limits`, fed by the
+// `anthropic-ratelimit-unified-*` response headers). With the opt-in statusline feed on, sessions
+// save them to a file and `ingest_claude_statusline` uses that instead of a request.
 // ---------------------------------------------------------------------------
 
-static CLAUDE_CACHE: Mutex<BTreeMap<String, (Instant, QuotaInfo)>> = Mutex::new(BTreeMap::new());
-const CLAUDE_CACHE_TTL: Duration = Duration::from_secs(60);
+/// How eagerly a quota read may hit the provider. Only Claude distinguishes the two today: its
+/// usage endpoint is the one that rate-limits hard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadPolicy {
+    /// A person asked for it (refresh button, login just finished, prime confirm): only the short
+    /// 60s cache applies.
+    Manual,
+    /// Background poller / window focus. `active` marks the account the bare CLI command uses right
+    /// now — it keeps the base pace; the others slow down while their numbers don't move.
+    Auto { active: bool },
+}
 
-// A 429 from the usage endpoint comes with a long Retry-After (observed ~1h). Every claude CLI
-// session on the same account polls this endpoint too, so many parallel sessions can exhaust it on
-// their own. Calling again before Retry-After only extends the block — so, per config dir, skip the
-// request until then and report the rate limit instead.
-static CLAUDE_BACKOFF: Mutex<BTreeMap<String, (Instant, chrono::DateTime<chrono::Utc>)>> =
-    Mutex::new(BTreeMap::new());
-/// Used when a 429 carries no (numeric) Retry-After.
+struct ClaudeCacheEntry {
+    fetched_at: Instant,
+    fetched_utc: chrono::DateTime<chrono::Utc>,
+    quota: QuotaInfo,
+    /// Consecutive properly-spaced reads that returned the same percentages — an account nobody is
+    /// using. Drives the slower pace in `claude_cache_ttl`.
+    unchanged_reads: u32,
+}
+
+static CLAUDE_CACHE: Mutex<BTreeMap<String, ClaudeCacheEntry>> = Mutex::new(BTreeMap::new());
+const CLAUDE_CACHE_TTL: Duration = Duration::from_secs(60);
+/// Base pace for automatic reads: just under the 5-minute background poller, so every poller tick
+/// refetches an account in use while window-focus refreshes in between reuse the cache.
+const CLAUDE_AUTO_TTL: Duration = Duration::from_secs(270);
+/// Automatic pace for an account whose numbers did not move: every 2nd, then every 4th poller tick.
+const CLAUDE_IDLE_TTLS: [Duration; 2] = [Duration::from_secs(570), Duration::from_secs(1170)];
+
+fn claude_cache_ttl(policy: ReadPolicy, unchanged_reads: u32) -> Duration {
+    match policy {
+        ReadPolicy::Manual => CLAUDE_CACHE_TTL,
+        ReadPolicy::Auto { active: true } => CLAUDE_AUTO_TTL,
+        ReadPolicy::Auto { active: false } => match unchanged_reads {
+            0 => CLAUDE_AUTO_TTL,
+            1 => CLAUDE_IDLE_TTLS[0],
+            _ => CLAUDE_IDLE_TTLS[1],
+        },
+    }
+}
+
+/// A cached window whose reset passed after the read no longer describes the account.
+fn claude_window_rolled_over(entry: &ClaudeCacheEntry) -> bool {
+    let now = chrono::Utc::now();
+    [&entry.quota.five_hour, &entry.quota.weekly]
+        .into_iter()
+        .filter_map(|window| window.reset_at.as_deref())
+        .filter_map(|reset| chrono::DateTime::parse_from_rfc3339(reset).ok())
+        .any(|reset| reset > entry.fetched_utc && reset <= now)
+}
+
+fn claude_same_usage(a: &QuotaInfo, b: &QuotaInfo) -> bool {
+    a.five_hour.percent_used == b.five_hour.percent_used
+        && a.weekly.percent_used == b.weekly.percent_used
+}
+
+// A 429 from the usage endpoint comes with a long Retry-After (observed ~1h, but also 0). Every
+// claude CLI session on the same account polls this endpoint too, so many parallel sessions can
+// exhaust it on their own. Calling again before the block lifts only extends it — so, per config
+// dir, skip the request until then and report the rate limit instead. Consecutive 429s double the
+// minimum wait, because a missing/zero Retry-After would otherwise have us knock every 5 minutes.
+struct ClaudeBackoff {
+    until: Instant,
+    at: chrono::DateTime<chrono::Utc>,
+    /// 429s in a row; cleared by the next successful read.
+    strikes: u32,
+}
+
+static CLAUDE_BACKOFF: Mutex<BTreeMap<String, ClaudeBackoff>> = Mutex::new(BTreeMap::new());
+/// Shortest wait after a first 429; doubles per consecutive 429 up to the escalation cap.
 const CLAUDE_DEFAULT_BACKOFF_SECS: u64 = 300;
+const CLAUDE_BACKOFF_ESCALATION_CAP_SECS: u64 = 60 * 60;
 const CLAUDE_MAX_BACKOFF_SECS: u64 = 2 * 60 * 60;
 
 /// Error returned while a config dir is backing off after a 429. Its text contains "429" so
@@ -263,31 +341,104 @@ impl std::fmt::Display for ClaudeRateLimited {
 
 impl std::error::Error for ClaudeRateLimited {}
 
+/// The stored access token is past its `expiresAt`, so the usage endpoint would only answer 401.
+/// Known offline — no request is sent. The app never renews the token itself (see
+/// `ClaudeTokenState`); the next `claude` run on the account does, and reads work again.
+#[derive(Debug)]
+pub(crate) struct ClaudeTokenExpired {
+    pub expired_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Leading words of the expired-token message; the UI matches on them to offer the token re-check.
+pub(crate) const CLAUDE_TOKEN_EXPIRED_PREFIX: &str = "Token đăng nhập hết hạn";
+
+impl std::fmt::Display for ClaudeTokenExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let local = self.expired_at.with_timezone(&chrono::Local);
+        write!(
+            f,
+            "{CLAUDE_TOKEN_EXPIRED_PREFIX} lúc {} — chạy `claude` trên account này để app đọc lại quota",
+            local.format("%H:%M %d-%m")
+        )
+    }
+}
+
+impl std::error::Error for ClaudeTokenExpired {}
+
+/// When the credential's access token is already past `expiresAt`, that moment. `None` when it is
+/// still valid or carries no `expiresAt` (then only the server can tell).
+fn claude_token_expired_at(
+    credentials: &serde_json::Value,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let expiry_ms = credentials
+        .get("claudeAiOauth")
+        .and_then(|oauth| oauth.get("expiresAt"))
+        .and_then(serde_json::Value::as_i64)
+        .filter(|ms| *ms > 0)?;
+    let expired_at = chrono::DateTime::from_timestamp_millis(expiry_ms)?;
+    (expired_at <= chrono::Utc::now()).then_some(expired_at)
+}
+
+// A 401/403 on a token that is not expired by its own clock (revoked, or the organisation turned
+// OAuth off) will not fix itself until the credential changes. Remember which token was refused so
+// automatic reads stop repeating the same doomed request; a manual read still goes through.
+static CLAUDE_AUTH_REJECTED: Mutex<BTreeMap<String, (Instant, String, u16)>> =
+    Mutex::new(BTreeMap::new());
+const CLAUDE_AUTH_REJECTED_RETRY: Duration = Duration::from_secs(30 * 60);
+
+fn claude_token_fingerprint(token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The status this exact token was refused with recently, if any.
+fn claude_auth_rejected(cache_key: &str, fingerprint: &str) -> Option<u16> {
+    let guard = CLAUDE_AUTH_REJECTED.lock().ok()?;
+    let (at, refused, status) = guard.get(cache_key)?;
+    (refused == fingerprint && at.elapsed() < CLAUDE_AUTH_REJECTED_RETRY).then_some(*status)
+}
+
 /// When this config dir is still backing off after a 429, the time the block lifts.
 fn claude_backoff_until(cache_key: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    let mut guard = CLAUDE_BACKOFF.lock().ok()?;
-    match guard.get(cache_key) {
-        Some((until, at)) if Instant::now() < *until => Some(*at),
-        Some(_) => {
-            guard.remove(cache_key);
-            None
-        }
-        None => None,
-    }
+    let guard = CLAUDE_BACKOFF.lock().ok()?;
+    // An elapsed entry stays in the map: its strike count matters if the next read 429s again.
+    guard
+        .get(cache_key)
+        .filter(|backoff| Instant::now() < backoff.until)
+        .map(|backoff| backoff.at)
 }
 
 fn start_claude_backoff(
     cache_key: &str,
     retry_after_secs: Option<u64>,
 ) -> chrono::DateTime<chrono::Utc> {
+    let mut guard = CLAUDE_BACKOFF.lock().ok();
+    let strikes = guard
+        .as_ref()
+        .and_then(|map| map.get(cache_key))
+        .map_or(0, |backoff| backoff.strikes);
+    let floor = CLAUDE_DEFAULT_BACKOFF_SECS
+        .saturating_mul(1 << strikes.min(8))
+        .min(CLAUDE_BACKOFF_ESCALATION_CAP_SECS);
     let secs = retry_after_secs
-        .unwrap_or(CLAUDE_DEFAULT_BACKOFF_SECS)
-        .clamp(60, CLAUDE_MAX_BACKOFF_SECS);
+        .unwrap_or(0)
+        .max(floor)
+        .min(CLAUDE_MAX_BACKOFF_SECS);
     let at = chrono::Utc::now() + chrono::Duration::seconds(secs as i64);
-    if let Ok(mut guard) = CLAUDE_BACKOFF.lock() {
-        guard.insert(
+    if let Some(map) = guard.as_mut() {
+        map.insert(
             cache_key.to_string(),
-            (Instant::now() + Duration::from_secs(secs), at),
+            ClaudeBackoff {
+                until: Instant::now() + Duration::from_secs(secs),
+                at,
+                strikes: strikes.saturating_add(1),
+            },
         );
     }
     at
@@ -302,27 +453,151 @@ pub(crate) fn invalidate_claude_cache(config_dir: &Path) {
     }
 }
 
-fn read_claude_quota(config_dir: &Path) -> Result<QuotaInfo> {
+/// Remember a read. `fetched_utc` is when the numbers were true — for a statusline document that is
+/// when the session wrote it, which may be minutes ago.
+fn store_claude_quota(cache_key: &str, quota: QuotaInfo, fetched_utc: chrono::DateTime<chrono::Utc>) {
+    let age = (chrono::Utc::now() - fetched_utc).to_std().unwrap_or_default();
+    let fetched_at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+    if let Ok(mut guard) = CLAUDE_CACHE.lock() {
+        // Count a read as "nothing moved" only when it is a full base interval after the previous
+        // one — a quick manual double-refresh says nothing about whether the account is in use.
+        let unchanged_reads = match guard.get(cache_key) {
+            Some(previous) if !claude_same_usage(&previous.quota, &quota) => 0,
+            Some(previous)
+                if fetched_at.saturating_duration_since(previous.fetched_at) >= CLAUDE_AUTO_TTL =>
+            {
+                previous.unchanged_reads.saturating_add(1)
+            }
+            Some(previous) => previous.unchanged_reads,
+            None => 0,
+        };
+        guard.insert(
+            cache_key.to_string(),
+            ClaudeCacheEntry {
+                fetched_at,
+                fetched_utc,
+                quota,
+                unchanged_reads,
+            },
+        );
+    }
+}
+
+/// Two reads describe the same window when their resets agree (the endpoint and the statusline
+/// round the timestamp differently).
+fn claude_same_window(a: &QuotaWindow, b: &QuotaWindow) -> bool {
+    match (
+        a.reset_at.as_deref().and_then(parse_rfc3339_epoch),
+        b.reset_at.as_deref().and_then(parse_rfc3339_epoch),
+    ) {
+        (Some(a), Some(b)) => (a - b).abs() <= 120,
+        _ => false,
+    }
+}
+
+/// Usage only grows inside one window, so of two reads of the same window the higher is the newer
+/// truth. Needed because every session saves the numbers of ITS last answer: an idle session that
+/// merely redraws its statusline would otherwise pull the figure back down.
+fn claude_keep_higher(window: &mut QuotaWindow, known: &QuotaWindow) {
+    if claude_same_window(window, known) && known.percent_used > window.percent_used {
+        window.percent_used = known.percent_used;
+    }
+}
+
+/// Take in what a running `claude` session saved through the statusline script (see
+/// `statusline.rs`) when it is newer than what the cache holds. It then counts as a read made at
+/// the moment the session wrote it, so an account in use never needs the usage endpoint — and keeps
+/// showing live numbers while that endpoint answers 429.
+fn ingest_claude_statusline(cache_key: &str, config_dir: &Path) {
+    let Some(seen) = crate::statusline::read_seen_limits(config_dir) else {
+        return;
+    };
+    let previous = CLAUDE_CACHE.lock().ok().and_then(|guard| {
+        guard
+            .get(cache_key)
+            .map(|entry| (entry.fetched_utc, entry.quota.clone()))
+    });
+    if previous
+        .as_ref()
+        .is_some_and(|(fetched_utc, _)| *fetched_utc >= seen.written_at)
+    {
+        return;
+    }
+    let window = |label: &str, seen: &crate::statusline::SeenWindow, is_active| QuotaWindow {
+        label: label.to_string(),
+        percent_used: Some(seen.percent_used),
+        reset_at: Some(seen.resets_at.to_rfc3339()),
+        is_active,
+    };
+    // A session reported a running 5-hour window, so it is active by definition.
+    let mut five_hour = window("5-hour limit", &seen.five_hour, Some(true));
+    let mut weekly = window("Weekly limit", &seen.seven_day, None);
+    let plan = match &previous {
+        Some((_, known)) => {
+            claude_keep_higher(&mut five_hour, &known.five_hour);
+            claude_keep_higher(&mut weekly, &known.weekly);
+            known.plan.clone()
+        }
+        None => None,
+    }
+    // The document has no plan; the stored credential does (same source as a normal read).
+    .or_else(|| claude_credentials_value(config_dir).as_ref().and_then(claude_plan));
+    let quota = QuotaInfo {
+        five_hour,
+        weekly,
+        models: None,
+        plan,
+        rate_limit_reset_credits: None,
+        prime_available: None,
+        rate_limited_until: None,
+        updated_at: Some(seen.written_at.to_rfc3339()),
+        error: None,
+    };
+    store_claude_quota(cache_key, quota, seen.written_at);
+}
+
+fn read_claude_quota(config_dir: &Path, policy: ReadPolicy) -> Result<QuotaInfo> {
     let cache_key = config_dir.to_string_lossy().to_string();
+    ingest_claude_statusline(&cache_key, config_dir);
     if let Ok(guard) = CLAUDE_CACHE.lock() {
-        if let Some((fetched_at, quota)) = guard.get(&cache_key) {
-            if fetched_at.elapsed() < CLAUDE_CACHE_TTL {
-                return Ok(quota.clone());
+        if let Some(entry) = guard.get(&cache_key) {
+            if entry.fetched_at.elapsed() < claude_cache_ttl(policy, entry.unchanged_reads)
+                && !claude_window_rolled_over(entry)
+            {
+                return Ok(entry.quota.clone());
             }
         }
     }
 
-    // One credential read serves both the request (accessToken) and the plan label
-    // (subscriptionType / rateLimitTier) — a second read would hit the keychain again.
     if let Some(until) = claude_backoff_until(&cache_key) {
         return Err(ClaudeRateLimited { until }.into());
     }
 
+    // One credential read serves the request (accessToken), the offline expiry check and the plan
+    // label (subscriptionType / rateLimitTier) — a second read would hit the keychain again.
     let credentials = claude_credentials_value(config_dir);
     let token = credentials
         .as_ref()
         .and_then(claude_access_token)
         .context("couldn't get Claude's OAuth token")?;
+    // An expired token can only earn a 401. We deliberately do NOT refresh it ourselves — rotating
+    // the one-time-use refresh token would invalidate a live `claude` session on this account (see
+    // `claude_oauth_token_fresh`) — so asking the server changes nothing, and a row of doomed
+    // requests every poll (one per idle account) is traffic the endpoint's limiter still counts.
+    // The CLI renews the token the next time it runs; `expiresAt` then moves and reads resume.
+    if let Some(expired_at) = credentials.as_ref().and_then(claude_token_expired_at) {
+        return Err(ClaudeTokenExpired { expired_at }.into());
+    }
+    let fingerprint = claude_token_fingerprint(&token);
+    if matches!(policy, ReadPolicy::Auto { .. }) {
+        if let Some(status) = claude_auth_rejected(&cache_key, &fingerprint) {
+            return Err(HttpStatusError {
+                status,
+                retry_after_secs: None,
+            }
+            .into());
+        }
+    }
     let version = claude_version().unwrap_or_else(|| "0.0.0".to_string());
     let user_agent = format!("claude-code/{version}");
     let request = |token: &str| {
@@ -336,10 +611,6 @@ fn read_claude_quota(config_dir: &Path) -> Result<QuotaInfo> {
             ],
         )
     };
-    // A 401/429 here means the stored access token has expired. We deliberately do NOT refresh it
-    // ourselves — rotating the one-time-use refresh token would invalidate a live `claude` session on
-    // this account (see `claude_oauth_token_fresh`). Surface the error so the UI shows an "open Claude
-    // Code to refresh" hint; the token gets renewed, conflict-free, the next time the CLI runs.
     let body = match request(&token) {
         Ok(body) => body,
         Err(error) => {
@@ -347,6 +618,11 @@ fn read_claude_quota(config_dir: &Path) -> Result<QuotaInfo> {
                 if http.status == 429 {
                     let until = start_claude_backoff(&cache_key, http.retry_after_secs);
                     return Err(ClaudeRateLimited { until }.into());
+                }
+                if http.status == 401 || http.status == 403 {
+                    if let Ok(mut guard) = CLAUDE_AUTH_REJECTED.lock() {
+                        guard.insert(cache_key, (Instant::now(), fingerprint, http.status));
+                    }
                 }
             }
             return Err(error);
@@ -357,9 +633,13 @@ fn read_claude_quota(config_dir: &Path) -> Result<QuotaInfo> {
         serde_json::from_str(&body).context("Claude usage response is not JSON")?;
     let quota = quota_from_claude_usage(&value, credentials.as_ref())?;
 
-    if let Ok(mut guard) = CLAUDE_CACHE.lock() {
-        guard.insert(cache_key, (Instant::now(), quota.clone()));
+    if let Ok(mut guard) = CLAUDE_BACKOFF.lock() {
+        guard.remove(&cache_key);
     }
+    if let Ok(mut guard) = CLAUDE_AUTH_REJECTED.lock() {
+        guard.remove(&cache_key);
+    }
+    store_claude_quota(&cache_key, quota.clone(), chrono::Utc::now());
     Ok(quota)
 }
 
@@ -542,7 +822,12 @@ pub(crate) struct ClaudeProfileIdentity {
 /// refresh token under a live `claude` session — see `claude_oauth_token_fresh`), so an expired
 /// token simply fails here and the caller retries after the CLI renews it.
 pub(crate) fn read_claude_profile(config_dir: &Path) -> Result<ClaudeProfileIdentity> {
-    let token = claude_oauth_token(config_dir).context("couldn't get Claude's OAuth token")?;
+    let credentials =
+        claude_credentials_value(config_dir).context("couldn't get Claude's OAuth token")?;
+    let token = claude_access_token(&credentials).context("couldn't get Claude's OAuth token")?;
+    if let Some(expired_at) = claude_token_expired_at(&credentials) {
+        return Err(ClaudeTokenExpired { expired_at }.into()); // would only 401 — don't ask
+    }
     let version = claude_version().unwrap_or_else(|| "0.0.0".to_string());
     let user_agent = format!("claude-code/{version}");
     let body = curl_get(
@@ -1460,7 +1745,8 @@ pub(crate) fn read_live_five_hour(
         ToolId::Cursor | ToolId::Opencode => Err(LiveQuotaError::Unsupported),
         ToolId::Claude => {
             invalidate_claude_cache(config_dir);
-            let quota = read_claude_quota(config_dir).map_err(|e| classify_live_quota_error(&e))?;
+            let quota = read_claude_quota(config_dir, ReadPolicy::Manual)
+                .map_err(|e| classify_live_quota_error(&e))?;
             Ok(quota.five_hour)
         }
         ToolId::Codex => {
@@ -1876,6 +2162,146 @@ mod tests {
         let capped = start_claude_backoff(key, Some(10_000_000));
         assert!(capped <= chrono::Utc::now() + chrono::Duration::seconds(2 * 60 * 60 + 5));
         CLAUDE_BACKOFF.lock().unwrap().remove(key);
+    }
+
+    #[test]
+    fn claude_repeated_rate_limits_wait_longer_each_time() {
+        let key = "/tmp/ai-switcher-test-backoff-strikes";
+        let secs_from_now =
+            |at: chrono::DateTime<chrono::Utc>| (at - chrono::Utc::now()).num_seconds();
+        // Retry-After 0 (seen live) must not mean "ask again right away".
+        let first = secs_from_now(start_claude_backoff(key, Some(0)));
+        assert!((295..=300).contains(&first), "first wait {first}s");
+        let second = secs_from_now(start_claude_backoff(key, None));
+        assert!((595..=600).contains(&second), "second wait {second}s");
+        let third = secs_from_now(start_claude_backoff(key, Some(0)));
+        assert!((1195..=1200).contains(&third), "third wait {third}s");
+        // A longer server-given wait still wins over the escalation floor.
+        let server = secs_from_now(start_claude_backoff(key, Some(5000)));
+        assert!((4995..=5000).contains(&server), "server wait {server}s");
+        CLAUDE_BACKOFF.lock().unwrap().remove(key);
+    }
+
+    #[test]
+    fn claude_automatic_reads_slow_down_for_accounts_that_do_not_move() {
+        let manual = claude_cache_ttl(ReadPolicy::Manual, 9);
+        assert_eq!(manual, Duration::from_secs(60));
+        let idle = |reads| claude_cache_ttl(ReadPolicy::Auto { active: false }, reads);
+        assert!(idle(0) < idle(1) && idle(1) < idle(2));
+        assert_eq!(idle(2), idle(50));
+        // The account in use keeps the base pace no matter how flat its numbers look.
+        assert_eq!(claude_cache_ttl(ReadPolicy::Auto { active: true }, 50), idle(0));
+        // Base pace sits under the 5-minute poller so each tick refetches an account in use.
+        assert!(idle(0) < Duration::from_secs(300));
+    }
+
+    #[test]
+    fn claude_cached_window_past_its_reset_is_stale() {
+        let now = chrono::Utc::now();
+        let entry = |reset: chrono::DateTime<chrono::Utc>| {
+            let mut quota = QuotaInfo::with_message("x");
+            quota.five_hour.reset_at = Some(reset.to_rfc3339());
+            ClaudeCacheEntry {
+                fetched_at: Instant::now(),
+                fetched_utc: now - chrono::Duration::minutes(10),
+                quota,
+                unchanged_reads: 0,
+            }
+        };
+        assert!(claude_window_rolled_over(&entry(now - chrono::Duration::minutes(1))));
+        assert!(!claude_window_rolled_over(&entry(now + chrono::Duration::minutes(30))));
+        // Already past when it was read: not a reason to refetch on every call.
+        assert!(!claude_window_rolled_over(&entry(now - chrono::Duration::minutes(20))));
+    }
+
+    #[test]
+    fn claude_expired_token_is_known_offline() {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let blob = |expires_at: i64| serde_json::json!({"claudeAiOauth": {"accessToken": "t", "expiresAt": expires_at}});
+        assert!(claude_token_expired_at(&blob(now_ms - 60_000)).is_some());
+        assert!(claude_token_expired_at(&blob(now_ms + 60_000)).is_none());
+        // No usable expiry → only the server can tell, so the request still goes out.
+        assert!(claude_token_expired_at(&blob(0)).is_none());
+        assert!(claude_token_expired_at(&serde_json::json!({"claudeAiOauth": {}})).is_none());
+
+        let expired_at = claude_token_expired_at(&blob(now_ms - 60_000)).unwrap();
+        let error: anyhow::Error = ClaudeTokenExpired { expired_at }.into();
+        assert!(error.to_string().starts_with(CLAUDE_TOKEN_EXPIRED_PREFIX));
+        assert_eq!(
+            classify_live_quota_error(&error),
+            LiveQuotaError::Authentication
+        );
+    }
+
+    #[test]
+    fn claude_statusline_document_counts_as_a_read() {
+        let dir = std::env::temp_dir().join(format!(
+            "ai-switcher-quota-statusline-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.to_string_lossy().to_string();
+        let five_reset = chrono::Utc::now() + chrono::Duration::hours(2);
+        let week_reset = chrono::Utc::now() + chrono::Duration::days(3);
+        let save = |five: f64, seven: f64| {
+            std::fs::write(
+                dir.join(crate::statusline::SNAPSHOT_FILE),
+                format!(
+                    r#"{{"rate_limits":{{"five_hour":{{"used_percentage":{five},"resets_at":{}}},"seven_day":{{"used_percentage":{seven},"resets_at":{}}}}}}}"#,
+                    five_reset.timestamp(),
+                    week_reset.timestamp()
+                ),
+            )
+            .unwrap();
+        };
+        let cached = || CLAUDE_CACHE.lock().unwrap().get(&key).map(|e| e.quota.clone());
+
+        // No request is made: the saved document alone answers an automatic read.
+        save(40.0, 12.0);
+        let quota = read_claude_quota(&dir, ReadPolicy::Auto { active: true }).unwrap();
+        assert_eq!(quota.five_hour.percent_used, Some(40.0));
+        assert_eq!(quota.weekly.percent_used, Some(12.0));
+        assert_eq!(quota.five_hour.is_active, Some(true));
+        assert!(quota.error.is_none());
+
+        // An idle session redrawing its statusline saves older, lower numbers for the same
+        // windows — the higher figure already known stays.
+        CLAUDE_CACHE.lock().unwrap().get_mut(&key).unwrap().fetched_utc -=
+            chrono::Duration::minutes(1);
+        save(25.0, 12.5);
+        ingest_claude_statusline(&key, &dir);
+        let merged = cached().unwrap();
+        assert_eq!(merged.five_hour.percent_used, Some(40.0));
+        assert_eq!(merged.weekly.percent_used, Some(12.5));
+
+        // A read newer than the document wins over it.
+        let mut newer = merged.clone();
+        newer.five_hour.percent_used = Some(55.0);
+        store_claude_quota(&key, newer, chrono::Utc::now() + chrono::Duration::seconds(5));
+        ingest_claude_statusline(&key, &dir);
+        assert_eq!(cached().unwrap().five_hour.percent_used, Some(55.0));
+
+        CLAUDE_CACHE.lock().unwrap().remove(&key);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_refused_token_is_remembered_until_it_changes() {
+        let key = "/tmp/ai-switcher-test-auth-rejected";
+        let old = claude_token_fingerprint("old-token");
+        assert_eq!(claude_auth_rejected(key, &old), None);
+        CLAUDE_AUTH_REJECTED
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), (Instant::now(), old.clone(), 403));
+        assert_eq!(claude_auth_rejected(key, &old), Some(403));
+        // The CLI renewed the credential → a different token → ask the server again.
+        assert_eq!(
+            claude_auth_rejected(key, &claude_token_fingerprint("new-token")),
+            None
+        );
+        CLAUDE_AUTH_REJECTED.lock().unwrap().remove(key);
     }
 
     #[test]

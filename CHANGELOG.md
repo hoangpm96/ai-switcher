@@ -5,6 +5,31 @@ All notable changes to **AI Account Switcher** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0] - 2026-11-30
+
+### Added
+
+- **Quota from the Claude Code sessions you already have open** (Settings → Quota Claude, off by
+  default). Each `claude` session saves the 5-hour / weekly numbers it already holds after every
+  answer, and the app reads that file instead of calling Anthropic's usage endpoint — an account in
+  use updates almost immediately and keeps its numbers while the endpoint answers HTTP 429. Turning
+  it on adds a `statusLine` command to Claude Code's shared `settings.json`; a statusline you
+  already have keeps showing, and turning it off puts the file back as it was. Applies to sessions
+  opened after it is turned on; API/proxy accounts are not affected.
+
+### Changed
+
+- **Far fewer calls to Anthropic's usage endpoint.** The account in use is read about every 5
+  minutes; other accounts whose numbers are not moving slow down to every 10, then 20 minutes, and
+  speed up again as soon as they change. Bringing the window to the front no longer triggers a
+  read for every account. The refresh buttons still read right away (60-second cache).
+- **An expired login no longer costs a request.** The app knows from the stored token that it has
+  expired and says "Token đăng nhập hết hạn lúc …" instead of sending a request that could only
+  come back `HTTP 401`. Run `claude` on that account and the numbers return by themselves.
+- **Repeated HTTP 429 waits longer each time** — 5, 10, 20 minutes, up to an hour — also when the
+  server says to retry at once. A login refused while its token looks valid (revoked, or OAuth
+  turned off by the organisation) is not retried automatically for 30 minutes.
+
 ## [0.13.2] - 2026-11-18
 
 ### Changed

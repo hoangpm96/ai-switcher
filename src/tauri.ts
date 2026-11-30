@@ -459,6 +459,8 @@ async function invoke<T>(command: string, args?: Record<string, unknown>): Promi
   ) {
     return structuredClone({ ...demoOverlaySettings, ...(args?.input as object | undefined) }) as T;
   }
+  if (command === "claude_statusline_status") return false as T;
+  if (command === "set_claude_statusline") return Boolean(args?.enabled) as T;
   if (command === "update_status" || command === "update_check" || command === "update_seen") {
     return structuredClone(demoUpdate) as T;
   }
@@ -733,7 +735,9 @@ export const api = {
     invoke<OverlaySettings>("set_overlay_settings", { input }),
   setOverlayEnabled: (enabled: boolean) =>
     invoke<OverlaySettings>("set_overlay_enabled", { enabled }),
-  refreshTool: (toolId: ToolId) => invoke<AppSnapshot>("refresh_tool", { toolId }),
+  /** `force`: a person pressed refresh. Without it the backend reuses recently read quota. */
+  refreshTool: (toolId: ToolId, force = false) =>
+    invoke<AppSnapshot>("refresh_tool", { toolId, force }),
   refreshAccount: (toolId: ToolId, accountId: string) =>
     invoke<AppSnapshot>("refresh_account", { toolId, accountId }),
   addAccount: (input: AddAccountInput) => invoke<AppSnapshot>("add_account", { input }),
@@ -786,6 +790,9 @@ export const api = {
     invoke<void>("delete_orphan_account_dir", { toolId, id }),
   openAutoPrimeLog: () => invoke<void>("open_auto_prime_log"),
   openAutoPrimeLogFolder: () => invoke<void>("open_auto_prime_log_folder"),
+  claudeStatuslineStatus: () => invoke<boolean>("claude_statusline_status"),
+  setClaudeStatusline: (enabled: boolean) =>
+    invoke<boolean>("set_claude_statusline", { enabled }),
   wakeHelperStatus: () => invoke<boolean>("wake_helper_status"),
   uninstallWakeHelper: () => invoke<boolean>("uninstall_wake_helper"),
   updateStatus: () => invoke<UpdateState>("update_status"),

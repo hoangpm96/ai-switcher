@@ -223,9 +223,9 @@ export function App() {
 
   // Auto-refresh real quota only while the app window is FOCUSED. Losing focus (typing in another
   // app, even if this window is still visible) stops the polling; refocusing refreshes immediately
-  // and resumes. `refresh_tool` fetches live usage; an `inFlight` guard coalesces overlapping
-  // refreshes and the 60s per-account backend cache absorbs the rest, so fast focus toggling can't
-  // hammer the provider's usage endpoint.
+  // and resumes. `refresh_tool` (automatic, not forced) lets the backend decide per account whether
+  // the numbers are old enough to fetch again, and an `inFlight` guard coalesces overlapping
+  // refreshes, so fast focus toggling can't hammer the provider's usage endpoint.
   useEffect(() => {
     let timer: number | undefined;
     let cancelled = false; // set on cleanup: blocks any async callback that resolves post-unmount
@@ -1008,6 +1008,42 @@ function SettingsView({
     };
   }, []);
 
+  // Statusline quota feed: running `claude` sessions save the quota they already know, so the app
+  // reads a file instead of calling Anthropic's rate-limited usage endpoint.
+  const [statuslineOn, setStatuslineOn] = useState(false);
+  const [statuslineBusy, setStatuslineBusy] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .claudeStatuslineStatus()
+      .then((on) => {
+        if (!cancelled) setStatuslineOn(on);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const toggleStatusline = async () => {
+    setStatuslineBusy(true);
+    try {
+      const on = await api.setClaudeStatusline(!statuslineOn);
+      setStatuslineOn(on);
+      notify(
+        on
+          ? "Đã bật. Các phiên claude mở từ giờ sẽ tự gửi quota về app."
+          : "Đã tắt và trả lại cấu hình statusline cũ.",
+        "success",
+      );
+    } catch (err) {
+      notify(errorMessage(err), "error");
+    } finally {
+      setStatuslineBusy(false);
+    }
+  };
+
   const removeWakeHelper = async () => {
     setWakeHelperBusy(true);
     try {
@@ -1095,6 +1131,31 @@ function SettingsView({
             </div>
           </div>
           <OverlaySettingsBar snapshot={snapshot} notify={notify} />
+        </div>
+
+        <div className="settingsSection">
+          <div className="settingsSectionHead">
+            <RefreshCw />
+            <div>
+              <strong>Quota Claude</strong>
+              <small>Cách app lấy số liệu quota của các account Claude.</small>
+            </div>
+          </div>
+          <div className="wakeRow">
+            <div className="wakeText">
+              <strong>Lấy quota từ phiên claude đang chạy</strong>
+              <span className="muted">
+                Mỗi phiên claude tự ghi quota sau từng câu trả lời, nên account đang dùng cập nhật
+                gần như tức thời mà app không phải gọi Anthropic (ít bị HTTP 429). Bật sẽ thêm
+                statusLine vào settings.json của Claude Code; statusline bạn đang có vẫn hiển thị
+                như cũ. Chỉ áp dụng cho phiên mở sau khi bật.
+              </span>
+            </div>
+            <button onClick={() => void toggleStatusline()} disabled={statuslineBusy}>
+              {statuslineBusy ? <Loader2 className="spin" size={14} /> : null}
+              {statuslineOn ? "Tắt" : "Bật"}
+            </button>
+          </div>
         </div>
 
         <div className="settingsSection">
@@ -2684,7 +2745,9 @@ function Quota({
   // (that used to invalidate a live `claude` session elsewhere, forcing a manual /login — verified
   // live 2026-07-08/09). It just re-reads the token: clears a transient 401, or tells you to log in
   // yourself if the token is genuinely expired. Other errors (network, parse) just show the message.
-  const isAuthError = !!quota.error && /\b40[13]\b/.test(quota.error);
+  // "Token đăng nhập hết hạn" is the backend's offline verdict (expiry known without a request).
+  const isAuthError =
+    !!quota.error && /\b40[13]\b|^Token đăng nhập hết hạn/.test(quota.error);
   const tokenButton = canRefreshToken && isAuthError && onRefreshToken && (
     <button
       className="linkBtn"

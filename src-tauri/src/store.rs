@@ -35,6 +35,10 @@ pub struct StoredState {
     /// deleted so the Usage tab can still name usage of removed accounts.
     #[serde(default)]
     pub claude_orgs: BTreeMap<String, crate::models::ClaudeOrgRecord>,
+    /// The statusline command the user had before turning on the statusline quota feed — still run
+    /// by our script, and put back into `settings.json` when the feed is turned off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_statusline_original: Option<String>,
 }
 
 fn default_threshold() -> f64 {
@@ -53,6 +57,7 @@ impl Default for StoredState {
             api_gateway: ApiGatewayConfig::default(),
             overlay: OverlaySettings::default(),
             claude_orgs: BTreeMap::new(),
+            claude_statusline_original: None,
         }
     }
 }

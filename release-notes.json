@@ -1,4 +1,20 @@
 {
+  "0.14.0": {
+    "app": [
+      {
+        "en": "Optional: read Claude quota from your open claude sessions, no polling",
+        "vi": "Tuỳ chọn: lấy quota Claude từ phiên claude đang mở, không cần gọi Anthropic"
+      },
+      {
+        "en": "Far fewer quota requests, so fewer HTTP 429 blocks",
+        "vi": "Gọi đọc quota ít hơn hẳn nên ít bị chặn HTTP 429"
+      },
+      {
+        "en": "An expired login says so, with the time, instead of HTTP 401",
+        "vi": "Đăng nhập hết hạn thì báo rõ kèm giờ, thay cho HTTP 401"
+      }
+    ]
+  },
   "0.13.1": {
     "app": [
       {

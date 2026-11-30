@@ -6,6 +6,7 @@ mod overlay;
 mod prime;
 mod pricing;
 mod quota;
+mod statusline;
 mod store;
 mod sysload;
 mod tools;
@@ -53,12 +54,22 @@ fn load_snapshot(state: State<'_, ManagedState>) -> Result<AppSnapshot, String> 
 }
 
 #[tauri::command]
-async fn refresh_tool(app: tauri::AppHandle, tool_id: ToolId) -> Result<AppSnapshot, String> {
+async fn refresh_tool(
+    app: tauri::AppHandle,
+    tool_id: ToolId,
+    // true = somebody pressed refresh; absent/false = automatic (focus, timers), which reuses
+    // recently read numbers instead of asking the provider again.
+    force: Option<bool>,
+) -> Result<AppSnapshot, String> {
     let app2 = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        app2.state::<ManagedState>()
-            .refresh_tool(tool_id, Some(&app2))
-            .map_err(display_error)
+        let state = app2.state::<ManagedState>();
+        if force.unwrap_or(false) {
+            state.refresh_tool(tool_id, Some(&app2))
+        } else {
+            state.refresh_tool_auto(tool_id, Some(&app2))
+        }
+        .map_err(display_error)
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -270,6 +281,18 @@ fn delete_orphan_account_dir(
 
 /// Whether leftover auto-prime LaunchDaemons (from the removed auto session feature) are still
 /// installed on this Mac — the UI offers a one-tap cleanup when true.
+#[tauri::command]
+fn claude_statusline_status(state: State<'_, ManagedState>) -> bool {
+    state.claude_statusline_enabled()
+}
+
+/// Turn the statusline quota feed on/off: running Claude Code sessions save the quota numbers they
+/// already have, so the app reads a file instead of calling the usage endpoint.
+#[tauri::command]
+fn set_claude_statusline(state: State<'_, ManagedState>, enabled: bool) -> Result<bool, String> {
+    state.set_claude_statusline(enabled).map_err(display_error)
+}
+
 #[tauri::command]
 fn wake_helper_status() -> bool {
     wake::legacy_daemons_installed()
@@ -528,6 +551,8 @@ pub fn run() {
             set_overlay_enabled,
             refresh_tool,
             refresh_account,
+            claude_statusline_status,
+            set_claude_statusline,
             add_account,
             add_api_account,
             fetch_gateway_models,
@@ -584,6 +609,8 @@ pub fn run() {
                 }
             }
 
+            app.state::<ManagedState>().heal_claude_statusline();
+
             // First quota read for every CLI, off the startup path so a slow network can't
             // delay the window appearing.
             let warm_handle = app.handle().clone();
@@ -591,7 +618,7 @@ pub fn run() {
                 let state = warm_handle.state::<ManagedState>();
                 let mut latest = None;
                 for tool_id in POLLED_TOOLS {
-                    if let Ok(snapshot) = state.refresh_tool(tool_id, Some(&warm_handle)) {
+                    if let Ok(snapshot) = state.refresh_tool_auto(tool_id, Some(&warm_handle)) {
                         latest = Some(snapshot);
                     }
                 }
@@ -602,15 +629,16 @@ pub fn run() {
             });
 
             // Background poller: periodically refresh quota + auto-switch if enabled.
-            // Refresh every 5 minutes (Claude's quota endpoint is rate-limited hard;
-            // the 5h/weekly quota changes slowly, so no need to poll more often).
+            // Tick every 5 minutes (Claude's quota endpoint is rate-limited hard; the 5h/weekly
+            // quota changes slowly). A tick is not a request per account: `refresh_tool_auto`
+            // skips expired tokens and reads idle accounts only every 2nd–4th tick.
             let handle = app.handle().clone();
             std::thread::spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_secs(300));
                 let state = handle.state::<ManagedState>();
                 let mut latest = None;
                 for tool_id in POLLED_TOOLS {
-                    if let Ok(snapshot) = state.refresh_tool(tool_id, Some(&handle)) {
+                    if let Ok(snapshot) = state.refresh_tool_auto(tool_id, Some(&handle)) {
                         latest = Some(snapshot);
                     }
                 }

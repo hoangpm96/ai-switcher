@@ -190,7 +190,7 @@ export function OverlayApp() {
   const refresh = useCallback(async () => {
     setRefreshing(true);
     try {
-      await Promise.allSettled(REFRESHABLE_TOOLS.map((tool) => api.refreshTool(tool)));
+      await Promise.allSettled(REFRESHABLE_TOOLS.map((tool) => api.refreshTool(tool, true)));
       // Read the combined state once everything settled — each refresh returns a snapshot from its
       // own moment, so taking one of them could show the older picture.
       const next = await api.getSnapshot();
