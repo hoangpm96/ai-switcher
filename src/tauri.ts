@@ -553,6 +553,20 @@ async function invoke<T>(command: string, args?: Record<string, unknown>): Promi
     };
     return structuredClone(demoSnapshot) as T;
   }
+  if (command === "install_codex") {
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    const codex = demoSnapshot.tools.find((tool) => tool.id === "codex");
+    if (codex) codex.installed = true;
+    demoSnapshot.toolSetups.codex = {
+      binaryPath: "/Users/demo/.local/bin/codex",
+      defaultConfigDir: "/Users/demo/.codex",
+      binarySource: "path",
+      configSource: "default",
+      validatedAt: new Date().toISOString(),
+      validationWarnings: [],
+    };
+    return structuredClone(demoSnapshot) as T;
+  }
   if (command === "set_auto_switch_setting") {
     const toolId = args?.toolId as ToolId;
     demoSnapshot.autoSwitchSettings[toolId] = {
@@ -762,6 +776,8 @@ export const api = {
   validateToolSetup: (input: SetToolSetupInput) =>
     invoke<DetectionReport>("validate_tool_setup", { input }),
   setToolSetup: (input: SetToolSetupInput) => invoke<AppSnapshot>("set_tool_setup", { input }),
+  /** Installs the Codex CLI if this Mac has none. Takes as long as the download (~170 MB). */
+  installCodex: () => invoke<AppSnapshot>("install_codex"),
   getUsage: (rangeDays: number) => invoke<UsageReport>("get_usage", { rangeDays }),
   getApiUsage: () => invoke<ApiUsageReport>("get_api_usage"),
   startApiGateway: (input: StartApiGatewayInput) =>

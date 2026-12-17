@@ -3,10 +3,10 @@ use crate::models::{
     ApiGatewayConfig, ApiGatewayKey, ApiGatewayServerState, ApiGatewaySnapshot, ApiProvider,
     ApiUsageReport, AppSnapshot, AutoSwitchSetting, ClaudeOrgRecord, CreateApiGatewayKeyInput,
     CreateApiGatewayKeyResult, CreateVirtualApiAccountInput, DeleteApiGatewayComboInput,
-    DeleteApiGatewayKeyInput, DetectionReport, OverlayRect, OverlaySettings, QuotaInfo,
+    DeleteApiGatewayKeyInput, DetectionReport, DetectionSource, OverlayRect, OverlaySettings, QuotaInfo,
     RenameAccountInput, SaveApiGatewayComboInput, SetAccountHiddenInput, SetApiGatewayAccountInput,
     SetLauncherInput, SetToolSetupInput, SetWeeklyLockInput, StartApiGatewayInput,
-    SwitchAccountInput, ToolId, ToolStatus, UsageOrgLabel, UsageReport, WeeklyLock,
+    SwitchAccountInput, ToolId, ToolSetup, ToolStatus, UsageOrgLabel, UsageReport, WeeklyLock,
 };
 use crate::quota::{
     read_claude_profile, read_quota, read_quota_with, ClaudeProfileIdentity, ReadPolicy,
@@ -798,6 +798,42 @@ impl ManagedState {
                 .map_err(|_| anyhow::anyhow!("state lock poisoned"))?;
             data.tool_setups
                 .insert(input.tool_id.as_str().to_string(), setup);
+            self.store.save(&data)?;
+        }
+        self.snapshot()
+    }
+
+    /// The "Install Codex" button: install the Codex CLI if this machine has none, then use it.
+    /// Blocks for as long as the download takes; the state lock is not held meanwhile.
+    pub fn install_codex(
+        &self,
+        on_progress: impl Fn(crate::codex_install::InstallProgress),
+    ) -> Result<AppSnapshot> {
+        let installed = {
+            let data = self
+                .data
+                .lock()
+                .map_err(|_| anyhow::anyhow!("state lock poisoned"))?;
+            is_installed_resolved(&data, &ToolId::Codex)
+        };
+        // Installed some other way since the window last looked: nothing to download.
+        let binary = if installed {
+            None
+        } else {
+            Some(crate::codex_install::install(
+                &crate::tools::home_dir(),
+                on_progress,
+            )?)
+        };
+        {
+            let mut data = self
+                .data
+                .lock()
+                .map_err(|_| anyhow::anyhow!("state lock poisoned"))?;
+            match binary {
+                Some(binary) => use_installed_codex(&self.store, &mut data, binary),
+                None => autodetect_missing_tool_setups(&self.store, &mut data),
+            }
             self.store.save(&data)?;
         }
         self.snapshot()
@@ -3076,6 +3112,42 @@ fn autodetect_missing_tool_setups(store: &Store, data: &mut StoredState) {
     }
 }
 
+/// Point the app at the Codex that was just installed. Set directly instead of auto-detected: a new
+/// install has no config yet, which detection reads as "ask the user". A config folder chosen
+/// earlier is kept.
+fn use_installed_codex(store: &Store, data: &mut StoredState, binary: std::path::PathBuf) {
+    let previous = data.tool_setups.remove(ToolId::Codex.as_str());
+    let (config_dir, config_source) = previous
+        .and_then(|setup| Some((setup.default_config_dir?, setup.config_source)))
+        .unwrap_or_else(|| {
+            (
+                default_config_dir(&ToolId::Codex),
+                DetectionSource::Default,
+            )
+        });
+    data.tool_setups.insert(
+        ToolId::Codex.as_str().to_string(),
+        ToolSetup {
+            binary_path: Some(binary),
+            default_config_dir: Some(config_dir),
+            binary_source: DetectionSource::Path,
+            config_source,
+            validated_at: Some(now()),
+            validation_warnings: Vec::new(),
+        },
+    );
+    // Accounts kept from an earlier Codex have commands that run the binary that is gone.
+    for account in data
+        .accounts
+        .iter()
+        .filter(|account| account.tool_id == ToolId::Codex && !account.hidden)
+    {
+        if let Err(error) = restore_launcher_file(account, store, data) {
+            eprintln!("[codex-install] launcher of {}: {error:#}", account.id);
+        }
+    }
+}
+
 fn is_installed_resolved(data: &StoredState, tool_id: &ToolId) -> bool {
     data.tool_setups
         .get(tool_id.as_str())
@@ -3721,6 +3793,42 @@ mod tests {
     #[test]
     fn local_time_label_passes_through_unparseable() {
         assert_eq!(local_time_label_from_iso("nope"), "nope");
+    }
+
+    #[test]
+    fn installed_codex_replaces_the_binary_and_keeps_the_config_dir() {
+        let root = std::env::temp_dir().join(format!("aisw_codex_setup_{}", std::process::id()));
+        let store = Store::for_test(root.clone()).unwrap();
+        let mut data = StoredState::default();
+        let key = ToolId::Codex.as_str();
+        let binary = std::path::PathBuf::from("/Users/me/.local/bin/codex");
+
+        // A machine that never had Codex gets the default config folder.
+        use_installed_codex(&store, &mut data, binary.clone());
+        let setup = &data.tool_setups[key];
+        assert_eq!(setup.binary_path.as_ref(), Some(&binary));
+        assert_eq!(
+            setup.default_config_dir.as_ref(),
+            Some(&default_config_dir(&ToolId::Codex))
+        );
+
+        // Codex was removed from where it used to be: only the binary changes.
+        let custom = std::path::PathBuf::from("/Users/me/codex-config");
+        data.tool_setups.insert(
+            key.to_string(),
+            ToolSetup {
+                binary_path: Some("/gone/codex".into()),
+                default_config_dir: Some(custom.clone()),
+                config_source: DetectionSource::Manual,
+                ..Default::default()
+            },
+        );
+        use_installed_codex(&store, &mut data, binary.clone());
+        let setup = &data.tool_setups[key];
+        assert_eq!(setup.binary_path.as_ref(), Some(&binary));
+        assert_eq!(setup.default_config_dir.as_ref(), Some(&custom));
+        assert_eq!(setup.config_source, DetectionSource::Manual);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn test_account(id: &str, hidden: bool, percent: f64) -> Account {

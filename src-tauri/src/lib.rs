@@ -1,5 +1,6 @@
 mod api_gateway;
 mod app_state;
+mod codex_install;
 mod detection;
 mod models;
 mod overlay;
@@ -352,6 +353,24 @@ fn set_tool_setup(
     state.set_tool_setup(input).map_err(display_error)
 }
 
+/// Install the Codex CLI on this machine (the Codex tab's button while there is none). Progress goes
+/// out as `codex-install-progress` events; resolves when it is installed or has failed.
+#[tauri::command]
+async fn install_codex(app: tauri::AppHandle) -> Result<AppSnapshot, String> {
+    let app2 = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        app2.state::<ManagedState>()
+            .install_codex(|progress| {
+                let _ = app2.emit(codex_install::EVENT, progress);
+            })
+            .map_err(display_error)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    tray::rebuild(&app);
+    result
+}
+
 /// Token usage + cost report for the Usage tab (Claude + Codex, aggregated per tool).
 /// `range_days` limits the totals to the last N local days (0 = all time).
 #[tauri::command]
@@ -577,6 +596,7 @@ pub fn run() {
             detect_tool_setup,
             validate_tool_setup,
             set_tool_setup,
+            install_codex,
             get_usage,
             get_api_usage,
             start_api_gateway,

@@ -522,6 +522,14 @@ export interface UsageReport {
   priceUpdatedAt: string | null;
 }
 
+/** A running Codex CLI install (mirrors `codex_install::InstallProgress` in Rust). */
+export interface CodexInstallProgress {
+  phase: "preparing" | "downloading" | "installing";
+  version: string | null;
+  /** Bytes downloaded so far. */
+  downloaded: number;
+}
+
 /** In-app update (mirrors `updater::UpdateState` in Rust). */
 export type UpdatePhase = "idle" | "available" | "downloading" | "installing";
 

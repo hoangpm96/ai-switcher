@@ -1635,6 +1635,61 @@ div.quotaError .linkBtn {
   white-space: nowrap;
 }
 
+/* "Install Codex" on the Codex tab while the CLI is missing (CodexInstall.tsx). */
+.installCard {
+  align-items: center;
+  background: var(--accent-soft);
+  border-radius: var(--radius-sm);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 12px;
+  padding: 14px;
+}
+
+.installCard > svg {
+  color: var(--accent);
+  flex: none;
+}
+
+.installText {
+  display: grid;
+  flex: 1 1 280px;
+  gap: 4px;
+  min-width: 0;
+}
+
+.installText strong {
+  font-size: 14px;
+}
+
+.installText small {
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.installActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.installStatus {
+  align-items: center;
+  display: inline-flex;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  gap: 8px;
+}
+
+.installStatus svg {
+  color: var(--accent);
+  height: 16px;
+  width: 16px;
+}
+
 .setupCurrent {
   display: grid;
   gap: 10px;

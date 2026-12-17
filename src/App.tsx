@@ -37,8 +37,9 @@ import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { CodexInstallCard, useCodexInstall } from "./CodexInstall";
 import { api } from "./tauri";
-import { UpdateCard, UpdatedNote, UpdateSettings, useUpdates } from "./Updates";
+import { L, UpdateCard, UpdatedNote, UpdateSettings, useUpdates } from "./Updates";
 import { UsageView } from "./UsageView";
 import logoUrl from "./assets/logo.svg";
 import type {
@@ -210,6 +211,20 @@ export function App() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  const codexInstall = useCodexInstall(
+    (next) => {
+      commitSnapshot(next);
+      notify(
+        L(
+          "Codex is installed. Click Add account to sign in.",
+          "Đã cài xong Codex. Bấm Add account để đăng nhập.",
+        ),
+      );
+    },
+    // A late failure can still leave a working `codex` behind: show what is really there.
+    () => void load(),
+  );
 
   // Backend pushes a fresh snapshot when a login finishes / a background auto-switch happens.
   useEffect(() => {
@@ -711,6 +726,10 @@ export function App() {
                 </button>
               </div>
             </div>
+
+            {currentTool.id === "codex" && !currentTool.installed && (
+              <CodexInstallCard state={codexInstall} onLocate={() => setDialog("setup")} />
+            )}
 
             {switchNotice && (
               <div className="drift">

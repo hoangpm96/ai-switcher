@@ -1,4 +1,16 @@
 {
+  "0.15.0": {
+    "app": [
+      {
+        "en": "No Codex on this Mac? Install it with one click from the Codex tab",
+        "vi": "Máy chưa có Codex? Bấm một nút ở tab Codex là cài xong"
+      },
+      {
+        "en": "OpenAI's official version, no Node.js or Mac password needed",
+        "vi": "Bản chính thức của OpenAI, không cần Node.js hay mật khẩu máy"
+      }
+    ]
+  },
   "0.14.0": {
     "app": [
       {

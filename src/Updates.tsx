@@ -12,7 +12,7 @@ import type { UpdateState } from "./types";
  */
 
 const VI = typeof navigator !== "undefined" && navigator.language.toLowerCase().startsWith("vi");
-const L = (en: string, vi: string) => (VI ? vi : en);
+export const L = (en: string, vi: string) => (VI ? vi : en);
 
 /** The release notes are a JSON list of `{ en, vi }` lines; fall back to plain text lines. */
 export function noteLines(notes?: string | null): string[] {

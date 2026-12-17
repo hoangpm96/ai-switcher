@@ -18,6 +18,8 @@
 - `store.rs`: persisted state paths and helpers.
 - `tools.rs`: CLI detection, profile login, symlinks, launchers, shell hook, delete cleanup.
 - `app_state.rs`: high-level account workflows: snapshot, add, switch, delete, refresh, auto-switch.
+- `codex_install.rs`: the "Install Codex" button — runs OpenAI's `install.sh` with `CODEX_HOME` removed
+  (so it never installs into an account profile) and reports progress.
 - `quota.rs`: quota readers for Claude, Codex, Cursor CLI, opencode Zen, Antigravity.
 - `overlay.rs`: the always-on-top quota overlay window (second frameless window, label `overlay`).
 - `usage.rs`: scans Claude/Codex JSONL logs and builds the Usage tab report.

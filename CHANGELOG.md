@@ -5,6 +5,17 @@ All notable changes to **AI Account Switcher** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.0] - 2026-12-17
+
+### Added
+
+- **Install Codex from the app.** While this Mac has no `codex` command, the Codex tab shows an
+  "Install Codex" button. It runs OpenAI's official installer (about 170 MB, no Node.js or admin
+  password), shows how much has been downloaded, and sets the CLI paths so "Add account" works right
+  away. Commands of Codex accounts you already had are pointed at the new install. Codex always goes
+  into `~/.codex` and `~/.local/bin`, never into an account's profile, so deleting an account can't
+  remove it. The installer adds `~/.local/bin` to PATH in your login profile if it is missing.
+
 ## [0.14.0] - 2026-11-30
 
 ### Added

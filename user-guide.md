@@ -83,7 +83,8 @@ Before adding accounts:
 
 - **macOS.**
 - For **Claude**: the `claude` CLI installed and on your `PATH`.
-- For **Codex**: the `codex` CLI installed and on your `PATH`.
+- For **Codex**: the `codex` CLI. If this Mac doesn't have it, open the Codex tab and
+  click **Install Codex**: the app runs OpenAI's official installer for you.
 - For **Antigravity**: **Antigravity IDE** installed at
   `/Applications/Antigravity IDE.app` (or the `antigravity-ide` binary on PATH).
 - A shell that is **zsh** (macOS default) or **bash**. The app edits your rc files.
