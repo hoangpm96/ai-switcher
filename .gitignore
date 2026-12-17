@@ -24,3 +24,8 @@ scripts/*
 test_codex_sandbox
 test_codex_sandbox.rs
 .agy-review-*
+
+# Skills installed by Reqwise Figma (not part of the app)
+.agent/
+.claude/skills/figma-*/
+.claude/skills/reqwise-diagram-rules.md
